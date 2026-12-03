@@ -1,0 +1,807 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>bitmap overflow scanner</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #000; color: #eee; }
+    main { width: min(720px, calc(100% - 32px)); min-height: 100vh; margin: auto;
+      display: flex; flex-direction: column; justify-content: center; padding: 48px 0; }
+    body.has-results main { justify-content: flex-start; }
+    .heading { display: flex; justify-content: space-between; align-items: baseline;
+      gap: 12px; margin-bottom: 8px; }
+    h1 { margin: 0; font-size: 1.6rem; line-height: 1.2; }
+    p { margin: 0 0 20px; }
+    #drop { border: 1px dashed #777; padding: 48px 16px; text-align: center;
+      cursor: pointer; transition: border-color .15s, background .15s; }
+    #drop.drag, #drop:hover { border-color: #eee; background: #111; }
+    #drop span { color: #aaa; }
+    #choose-folder { font: inherit; color: #aaa; background: none; border: 0;
+      padding: 0; cursor: pointer; text-decoration: underline;
+      text-underline-offset: 2px; white-space: nowrap; }
+    #choose-folder:hover { color: #fff; }
+    #choose-folder:focus-visible, #drop:focus-visible { outline: 2px solid #eee;
+      outline-offset: 3px; }
+    #status { color: #aaa; font-size: .9rem; }
+    #status { margin-top: 12px; }
+    #status:empty { display: none; }
+    .result-list { list-style: none; margin: 0; padding: 0; }
+    .result-list > li { margin: 0; padding: 5px 0; overflow-wrap: anywhere; }
+    summary { cursor: pointer; }
+    summary:focus-visible { outline: 2px solid #eee; outline-offset: 2px; }
+    .danger { color: #ff7b7b; }
+    .warning { color: #ffd28b; }
+    .clear { color: #a5e2ac; }
+    .details { color: #aaa; font-size: .9rem; margin: 4px 0 12px 20px; }
+    .details p { margin: 0 0 4px; }
+    ul { margin: 8px 0 0; padding-left: 20px; }
+    li { margin: 6px 0; }
+    @media (max-width: 480px) { #drop { padding: 36px 12px; } }
+  </style>
+</head>
+<body>
+<main>
+  <div class="heading">
+    <h1>bitmap overflow scanner</h1>
+    <button id="choose-folder" type="button">scan folder</button>
+  </div>
+  <div id="drop" role="button" tabindex="0" aria-label="choose files">
+    <span>paste or drag files here<br>
+      click to select files [.zip, .flp, .fst, .bmp, .dib]</span>
+  </div>
+  <input id="files" type="file" accept=".flp,.fst,.zip,.bmp,.dib" multiple hidden>
+  <input id="folder" type="file" webkitdirectory multiple hidden>
+  <p id="status" role="status" aria-live="polite"></p>
+  <div id="results"></div>
+</main>
+<script>
+'use strict';
+
+const MAX_FILE = 256 * 1024 * 1024;
+const MAX_ENTRIES = 2000;
+const MAX_ZIP_DEPTH = 3;
+const SUPPORTED_FILE = /\.(flp|fst|zip|bmp|dib)$/i;
+const utf8 = new TextDecoder();
+const utf16 = new TextDecoder('utf-16le');
+
+function u16(bytes, at) {
+  return bytes[at] | bytes[at + 1] << 8;
+}
+
+function u32(bytes, at) {
+  return (bytes[at] | bytes[at + 1] << 8 |
+    bytes[at + 2] << 16 | bytes[at + 3] << 24) >>> 0;
+}
+
+function has(bytes, at, text) {
+  if (at < 0 || at + text.length > bytes.length) return false;
+  for (let i = 0; i < text.length; i++) {
+    if (bytes[at + i] !== text.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function hex(value) {
+  return '0x' + value.toString(16).toUpperCase();
+}
+
+function projectEvents(bytes) {
+  if (!has(bytes, 0, 'FLhd') || bytes.length < 22) throw Error('invalid FLhd header');
+  const headerSize = u32(bytes, 4);
+  const chunk = 8 + headerSize;
+  if (headerSize < 6 || !has(bytes, chunk, 'FLdt') || chunk + 8 > bytes.length) {
+    throw Error('missing FLdt chunk');
+  }
+  const start = chunk + 8;
+  const declaredEnd = start + u32(bytes, chunk + 4);
+  const events = [];
+  let plugin = '';
+  let at = start;
+  while (at < bytes.length) {
+    if (events.length >= 1000000) throw Error('too many FL events');
+    const offset = at;
+    let id = bytes[at++];
+    let kind = id >>> 6;
+    if (id === 0xAC) {
+      if (at + 4 > bytes.length) throw Error('truncated extended event at ' + hex(offset));
+      id = u32(bytes, at);
+      at += 4;
+      const nibble = id >>> 28;
+      kind = nibble === 0 ? 0 : nibble === 4 ? 1 :
+        nibble === 8 ? 2 : nibble === 12 ? 3 : 4;
+    }
+    let length = [1, 2, 4, 0, 0][kind];
+    if (kind === 3) {
+      for (let i = 0; i < 5; i++) {
+        if (at >= bytes.length) throw Error('truncated event length at ' + hex(offset));
+        const digit = bytes[at++];
+        length += (digit & 127) * 2 ** (i * 7);
+        if (!(digit & 128)) break;
+        if (i === 4) throw Error('invalid event length at ' + hex(offset));
+      }
+    }
+    const truncated = at + length > bytes.length;
+    const end = Math.min(at + length, bytes.length);
+    if (id === 0xC9 && length >= 4 && length <= 256) {
+      const name = utf16.decode(bytes.subarray(at, end)).split('\0')[0].trim();
+      plugin = /^[\x20-\x7e]+$/.test(name) ? name : '';
+    }
+    events.push({ start: at, end, id, plugin });
+    if (id === 0xD5) plugin = '';
+    at = end;
+    if (truncated) {
+      return { events, declaredEnd, truncatedAt: offset };
+    }
+  }
+  return { events, declaredEnd };
+}
+
+function eventAt(events, at) {
+  let low = 0;
+  let high = events.length - 1;
+  while (low <= high) {
+    const middle = (low + high) >>> 1;
+    const event = events[middle];
+    if (at < event.start) high = middle - 1;
+    else if (at >= event.end) low = middle + 1;
+    else return event;
+  }
+  return null;
+}
+
+function inspectDib(bytes, dibAt, end) {
+  const size = u32(bytes, dibAt);
+  if (size !== 40) return { kind: 'other' };
+  const count = u32(bytes, dibAt + 32);
+  const readBytes = Math.imul(count, 4);
+  const masks = u32(bytes, dibAt + 16) === 3 ? 12 : 0; // BI_BITFIELDS
+  const available = Math.max(0, end - (dibAt + 40 + masks));
+  let kind = 'normal';
+  if (count >= 0x80000000) {
+    kind = readBytes > 1024 && available > 1024 ? 'overflow' : 'suspicious';
+  }
+  return { kind, count, readBytes, available };
+}
+
+function scanImages(bytes, label, events, report) {
+  for (let at = bytes.indexOf(66); at >= 0 && at + 18 <= bytes.length;
+       at = bytes.indexOf(66, at + 1)) {
+    if (bytes[at + 1] !== 77) continue;
+    const dibAt = at + 14;
+    const event = events ? eventAt(events, at) : null;
+    const physicalEnd = event ? event.end : bytes.length;
+    if (dibAt + 4 > physicalEnd) continue;
+    const size = u32(bytes, dibAt);
+    if (size < 12 || size > 4096) continue;
+    const partial = dibAt + size > physicalEnd;
+    if (partial) {
+      report.suspicious = true;
+      report.warnings.push(label + ': partial bmp header at ' + hex(at));
+    }
+    if (size === 40 && at + 50 > physicalEnd) continue;
+    if (partial && size !== 40) continue;
+
+    let end = physicalEnd;
+    if (event && event.id === 0xD5 && event.plugin === 'BeepMap' &&
+        event.end - event.start >= 4) {
+      const version = u32(bytes, event.start);
+      const imageAt = event.start + (version === 0 ? 0x44 :
+        version === 1 ? 0x1B0 : -1);
+      if (at === imageAt) {
+        const imageLength = u32(bytes, at - 4);
+        // beepmap sizes its memory stream from this field before decoding
+        end = at + imageLength;
+        if (at + imageLength > event.end) {
+          report.suspicious = true;
+          report.warnings.push(label +
+            ': BeepMap image length exceeds supplied plugin state');
+        }
+      }
+    }
+    const details = inspectDib(bytes, dibAt, end);
+    if (partial && details.count >= 0x80000000) details.kind = 'suspicious';
+    report.bmps.push({ ...details, label, offset: at, partial });
+  }
+}
+
+// scan referenced bmps
+function scanReferences(bytes, label, report) {
+  let found = 0;
+  for (let at = 0; at + 3 < bytes.length && found < 20; at++) {
+    if (bytes[at] !== 46) continue;
+    const ascii = /^(bmp|dib)$/i.test(String.fromCharCode(
+      bytes[at + 1], bytes[at + 2], bytes[at + 3]));
+    const wide = at + 7 < bytes.length && bytes[at + 1] === 0 &&
+      bytes[at + 3] === 0 && bytes[at + 5] === 0 && bytes[at + 7] === 0 &&
+      /^(bmp|dib)$/i.test(String.fromCharCode(
+        bytes[at + 2], bytes[at + 4], bytes[at + 6]));
+    if (!ascii && !wide) continue;
+    const step = wide ? 2 : 1;
+    let first = at;
+    while (first >= step && at - first < 200) {
+      const c = bytes[first - step];
+      if (wide && bytes[first - 1] !== 0) break;
+      if (c < 32 || c > 126) break;
+      first -= step;
+    }
+    const chars = [];
+    for (let p = first; p <= at + 3 * step; p += step) {
+      if (p >= bytes.length || bytes[p] < 32 || bytes[p] > 126) break;
+      chars.push(String.fromCharCode(bytes[p]));
+    }
+    const path = chars.join('');
+    if (path.length > 4 || (wide && path.length === 4)) {
+      report.references.push({ path: path.length === 4 ?
+        '[unreadable utf-16 name]' + path : path });
+      found++;
+    }
+    at += wide ? 7 : 3;
+  }
+  if (found === 20) {
+    report.warnings.push(label + ': external image reference list is capped at 20');
+  }
+}
+
+const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, index) => {
+  let value = index;
+  for (let i = 0; i < 8; i++) {
+    value = value >>> 1 ^ (value & 1 ? 0xEDB88320 : 0);
+  }
+  return value >>> 0;
+});
+
+function crc32(bytes) {
+  let value = 0xFFFFFFFF;
+  for (const byte of bytes) value = value >>> 8 ^ CRC_TABLE[(value ^ byte) & 255];
+  return (value ^ 0xFFFFFFFF) >>> 0;
+}
+
+// read the central directory as zipentries can use data descriptors
+function zipEntries(bytes) {
+  let end = -1;
+  for (let at = bytes.length - 22; at >= Math.max(0, bytes.length - 65557); at--) {
+    if (has(bytes, at, 'PK\x05\x06') && at + 22 + u16(bytes, at + 20) === bytes.length) {
+      end = at;
+      break;
+    }
+  }
+  if (end < 0) throw Error('zip central directory not found');
+  if (u16(bytes, end + 4) || u16(bytes, end + 6)) throw Error('multi-disk zip is unsupported');
+  const count = u16(bytes, end + 10);
+  const size = u32(bytes, end + 12);
+  let at = u32(bytes, end + 16);
+  if (count === 0xFFFF || size === 0xFFFFFFFF || at === 0xFFFFFFFF) {
+    throw Error('zip64 is unsupported');
+  }
+  if (count > MAX_ENTRIES) throw Error('zip has too many entries');
+  if (at + size > end) throw Error('zip central directory is truncated');
+  const entries = [];
+  for (let i = 0; i < count; i++) {
+    if (!has(bytes, at, 'PK\x01\x02') || at + 46 > end) {
+      throw Error('invalid zip central directory');
+    }
+    const nameLength = u16(bytes, at + 28);
+    const extraLength = u16(bytes, at + 30);
+    const commentLength = u16(bytes, at + 32);
+    const next = at + 46 + nameLength + extraLength + commentLength;
+    if (next > end) throw Error('truncated zip entry');
+    entries.push({
+      name: utf8.decode(bytes.subarray(at + 46, at + 46 + nameLength)),
+      flags: u16(bytes, at + 8),
+      method: u16(bytes, at + 10),
+      crc: u32(bytes, at + 16),
+      compressed: u32(bytes, at + 20),
+      unpacked: u32(bytes, at + 24),
+      local: u32(bytes, at + 42)
+    });
+    at = next;
+  }
+  return entries;
+}
+
+async function inflateRaw(bytes, limit) {
+  if (typeof DecompressionStream === 'undefined') {
+    throw Error('this browser cannot decompress zip entries');
+  }
+  let stream;
+  try {
+    stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  } catch {
+    throw Error('this browser lacks raw-deflate zip support');
+  }
+  const reader = stream.getReader();
+  const parts = [];
+  let length = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      length += value.length;
+      if (length > limit) {
+        await reader.cancel();
+        throw Error('zip entry exceeds the scan size limit');
+      }
+      parts.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const output = new Uint8Array(length);
+  let at = 0;
+  for (const part of parts) {
+    output.set(part, at);
+    at += part.length;
+  }
+  return output;
+}
+
+async function unzipEntry(bytes, entry, report, label) {
+  if (entry.flags & 1) throw Error('encrypted zips are unsupported');
+  if (entry.unpacked === 0xFFFFFFFF || entry.compressed === 0xFFFFFFFF ||
+      entry.local === 0xFFFFFFFF) throw Error('zip64 is unsupported');
+  if (entry.unpacked > MAX_FILE) throw Error('zip exceeds scan size limit');
+  if (!has(bytes, entry.local, 'PK\x03\x04') || entry.local + 30 > bytes.length) {
+    throw Error('invalid zip local header');
+  }
+  const start = entry.local + 30 + u16(bytes, entry.local + 26) +
+    u16(bytes, entry.local + 28);
+  if (start + entry.compressed > bytes.length) throw Error('truncated zip data');
+  const compressed = bytes.subarray(start, start + entry.compressed);
+  let data;
+  if (entry.method === 0) data = compressed.slice();
+  else if (entry.method === 8) data = await inflateRaw(compressed, MAX_FILE);
+  else throw Error('unsupported zip compression method ' + entry.method);
+  if (data.length !== entry.unpacked || crc32(data) !== entry.crc) {
+    report.warnings.push(label + ': zip size or checksum mismatch');
+  }
+  return data;
+}
+
+async function inspect(bytes, label, depth, report) {
+  if (bytes.length > MAX_FILE) throw Error('file exceeds 256 MiB scan limit');
+  if (has(bytes, 0, 'PK\x03\x04')) {
+    if (depth >= MAX_ZIP_DEPTH) throw Error('nested zip depth limit reached');
+    const relevant = name => /\.(flp|fst|bmp|dib|zip)$/i.test(name);
+    const entries = zipEntries(bytes).sort((a, b) =>
+      Number(relevant(b.name)) - Number(relevant(a.name)));
+    if (!entries.length) report.warnings.push(label + ': empty zip');
+    let total = 0;
+    for (const entry of entries) {
+      if (entry.name.endsWith('/')) continue;
+      const next = label + ' / ' + entry.name;
+      total += entry.unpacked;
+      if (total > MAX_FILE) {
+        report.warnings.push(next + ': zip total exceeds 256 MiB scan limit');
+        continue;
+      }
+      try {
+        const data = await unzipEntry(bytes, entry, report, next);
+        await inspect(data, next, depth + 1, report);
+      } catch (error) {
+        report.warnings.push(next + ': ' + error.message);
+      }
+    }
+    return;
+  }
+
+  let events = null;
+  if (has(bytes, 0, 'FLhd')) {
+    report.projects++;
+    try {
+      const parsed = projectEvents(bytes);
+      events = parsed.events;
+      if (parsed.truncatedAt !== undefined) {
+        report.warnings.push(label + ': truncated FL event at ' +
+          hex(parsed.truncatedAt));
+      }
+      if (parsed.declaredEnd !== bytes.length) {
+        report.warnings.push(label + ': FLdt length differs from file length');
+      }
+    } catch (error) {
+      report.warnings.push(label + ': ' + error.message);
+    }
+    scanReferences(bytes, label, report);
+  } else if (has(bytes, 0, 'BM')) {
+    report.images.push(label);
+  } else if (/\.dib$/i.test(label)) {
+    if (bytes.length >= 40 && u32(bytes, 0) === 40) {
+      report.images.push(label);
+      report.bmps.push({ ...inspectDib(bytes, 0, bytes.length), label,
+        offset: 0, headerless: true });
+    } else {
+      const partial = bytes.length >= 4 && u32(bytes, 0) === 40;
+      if (partial) report.suspicious = true;
+      report.warnings.push(label + (partial ? ': partial dib header' :
+        ': unsupported headerless dib'));
+    }
+  }
+  scanImages(bytes, label, events, report);
+  if (has(bytes, 0, 'BM') &&
+      !report.bmps.some(item => item.label === label && item.offset === 0)) {
+    report.suspicious = true;
+    report.warnings.push(label + ': bmp header is incomplete or unsupported');
+  }
+}
+
+async function scanFile(file, label = file.name) {
+  const report = { name: label, projects: 0, images: [], bmps: [],
+    references: [], warnings: [], suspicious: false };
+  try {
+    if (file.size > MAX_FILE) throw Error('file exceeds 256 MiB scan limit');
+    await inspect(new Uint8Array(await file.arrayBuffer()), label, 0, report);
+  } catch (error) {
+    report.warnings.push(label + ': ' + error.message);
+  }
+  if (!report.projects && !report.bmps.length && !report.images.length &&
+      !report.warnings.length) {
+    report.warnings.push(label + ': no flp, fst, or bmp data found');
+  }
+  return report;
+}
+
+function resultTier(report) {
+  if (report.suspicious || report.bmps.some(item =>
+      item.kind === 'overflow' || item.kind === 'suspicious' || item.partial)) return 0;
+  if (report.warnings.length || report.references.length) return 1;
+  return 2;
+}
+
+// UI: choose files, choose a folder, drop folders recursively, or paste files anywhere.
+if (typeof document !== 'undefined') {
+  const drop = document.querySelector('#drop');
+  const filesInput = document.querySelector('#files');
+  const folderInput = document.querySelector('#folder');
+  const chooseFolder = document.querySelector('#choose-folder');
+  const status = document.querySelector('#status');
+  const results = document.querySelector('#results');
+  let run = 0;
+  const pause = () => new Promise(resolve => setTimeout(resolve, 0));
+  const countWord = (count, word) => count + ' ' + word +
+    (count === 1 ? '' : 's');
+  const fileCount = count => countWord(count, 'file');
+
+  function element(tag, value, parent, className = '') {
+    const node = document.createElement(tag);
+    node.textContent = value;
+    node.className = className;
+    parent.append(node);
+    return node;
+  }
+
+  const basename = name => name.split(/[\\/]/).pop();
+
+  function render(report, list) {
+    const tier = report.tier;
+    const hasOverflow = report.bmps.some(item => item.kind === 'overflow');
+    const labels = ['malicious', 'incomplete', 'safe'];
+    const tones = ['danger', 'warning', 'clear'];
+    const row = element('li', '', list);
+    const disclosure = element('details', '', row);
+    const summary = element('summary', basename(report.name) +
+      ' (' + labels[tier] + ')', disclosure, tones[tier]);
+    if (tier === 1) {
+      summary.title = 'scan incomplete; expand for the reason.';
+    } else if (tier === 0 && !hasOverflow) {
+      summary.title = 'suspicious bmp data; expand for the precise finding.';
+    }
+    let loaded = false;
+    disclosure.ontoggle = () => {
+      if (!disclosure.open || loaded) return;
+      loaded = true;
+      renderDetails(report, disclosure, hasOverflow, tier);
+    };
+  }
+
+  function renderDetails(report, disclosure, hasOverflow, tier) {
+    const section = element('div', '', disclosure, 'details');
+    element('p', countWord(report.projects, 'flp/fst stream') + ', ' +
+      countWord(report.bmps.length, 'bmp/dib header') + ' identified', section);
+    if (tier === 2) {
+      element('p', 'no documented overflow pattern found; other risks may still exist.',
+        section);
+    } else if (tier === 1) {
+      element('p', 'scan incomplete; this file has not been cleared.', section);
+    } else if (!hasOverflow) {
+      element('p', 'suspicious bmp data; an overflow is not confirmed.', section);
+    }
+
+    const notable = report.bmps.filter(item => item.kind === 'overflow' ||
+      item.kind === 'suspicious');
+    if (notable.length) {
+      const list = element('ul', '', section);
+      for (const item of notable) {
+        const type = item.headerless ? 'dib' : 'bmp';
+        const source = item.label === report.name ? '' : ' in ' +
+          item.label.replace(report.name + ' / ', '');
+        const text = (item.kind === 'overflow' ? 'overflow pattern found' :
+          'suspicious palette count') + ' at ' + hex(item.offset) + ' ' +
+          type + source + ' (biClrUsed=' + hex(item.count) + ', ' +
+          item.readBytes + '-byte palette read, ' + item.available +
+          ' bytes available)';
+        element('li', text, list);
+      }
+    }
+    if (report.references.length) {
+      element('p', 'external bmp/dib references', section);
+      const list = element('ul', '', section);
+      for (const ref of report.references) {
+        const match = ref.matches.length ?
+          'possible supplied match: ' + ref.matches.join(', ') :
+          'image not supplied; select it to inspect.';
+        element('li', ref.path + ' — ' + match, list);
+      }
+    }
+    if (report.warnings.length) {
+      element('p', 'warnings', section);
+      const list = element('ul', '', section);
+      for (const warning of report.warnings) {
+        const text = warning.startsWith(report.name + ': ') ?
+          warning.slice(report.name.length + 2) :
+          warning.startsWith(report.name + ' / ') ?
+            warning.slice(report.name.length + 3) : warning;
+        element('li', text, list);
+      }
+    }
+  }
+
+  function matchReferences(reports) {
+    const images = reports.flatMap(report => report.images);
+    const normalize = path => path.replace(/\\/g, '/').toLowerCase();
+    for (const report of reports) for (const ref of report.references) {
+      const path = normalize(ref.path);
+      const filename = path.split('/').pop();
+      ref.matches = images.filter(image => {
+        const value = normalize(image.split(' / ').pop());
+        return value.endsWith(path) || value.split('/').pop() === filename;
+      });
+    }
+  }
+
+  async function scan(selected) {
+    const thisRun = ++run;
+    document.body.classList.add('has-results');
+    results.replaceChildren();
+    const relevant = selected.filter(item => SUPPORTED_FILE.test(item.name));
+    if (!relevant.length) {
+      status.textContent = 'scanned 0 files';
+      return;
+    }
+    status.textContent = 'scanned 0 of ' + fileCount(relevant.length) + '…';
+    await pause();
+    const reports = Array(relevant.length);
+    // Let reads and ZIP decompression overlap within a conservative memory budget.
+    const largest = relevant.reduce((size, item) =>
+      Math.max(size, item.file.size), 0);
+    const cores = Math.max(1, globalThis.navigator?.hardwareConcurrency || 4);
+    const memoryGiB = globalThis.navigator?.deviceMemory || 4;
+    const reserve = Math.max(MAX_FILE, Math.min(2 * MAX_FILE, 2 * largest));
+    const memoryBudget = memoryGiB * 1024 ** 3 / 4;
+    const parallel = Math.max(1, Math.min(relevant.length, cores - 1,
+      Math.floor(memoryBudget / reserve)));
+    let next = 0;
+    let completed = 0;
+    let lastStatus = Date.now();
+    async function worker() {
+      let lastPause = Date.now();
+      while (thisRun === run) {
+        const index = next++;
+        if (index >= relevant.length) return;
+        const item = relevant[index];
+        reports[index] = await scanFile(item.file, item.name);
+        if (thisRun === run) {
+          completed++;
+          const now = Date.now();
+          if (completed === 1 || completed === relevant.length ||
+              now - lastStatus >= 100) {
+            status.textContent = 'scanned ' + completed + ' of ' +
+              fileCount(relevant.length) + '…';
+            lastStatus = now;
+          }
+        }
+        if (Date.now() - lastPause >= 50) {
+          await pause();
+          lastPause = Date.now();
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(parallel, relevant.length) },
+      () => worker()));
+    if (thisRun !== run) return;
+    matchReferences(reports);
+    for (const report of reports) report.tier = resultTier(report);
+    reports.sort((a, b) =>
+      a.tier - b.tier ||
+      basename(a.name).localeCompare(basename(b.name), undefined,
+        { sensitivity: 'base' }) ||
+      a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    const list = element('ul', '', results, 'result-list');
+    status.textContent = 'displaying 0 of ' + reports.length + ' results…';
+    await pause();
+    let lastDisplayStatus = Date.now();
+    for (let i = 0; i < reports.length; i++) {
+      if (thisRun !== run) return;
+      render(reports[i], list);
+      if ((i + 1) % 100 === 0 || i + 1 === reports.length) {
+        const now = Date.now();
+        if (i + 1 === 100 || i + 1 === reports.length ||
+            now - lastDisplayStatus >= 100) {
+          status.textContent = 'displaying ' + (i + 1) + ' of ' +
+            reports.length + ' results…';
+          lastDisplayStatus = now;
+        }
+        await pause();
+      }
+    }
+    if (thisRun !== run) return;
+    const totals = [0, 0, 0];
+    for (const report of reports) totals[report.tier]++;
+    const summary = ['scanned ' + fileCount(reports.length)];
+    if (totals[0]) summary.push(totals[0] + ' malicious');
+    if (totals[1]) summary.push(totals[1] + ' incomplete');
+    if (totals[2]) summary.push(totals[2] + ' safe');
+    status.textContent = summary.join(', ');
+  }
+
+  function fileItems(files) {
+    return Array.from(files, file => ({
+      file, name: file.webkitRelativePath || file.name
+    }));
+  }
+
+  async function folderItems(files, thisRun) {
+    const selected = [];
+    const total = files.length;
+    status.textContent = 'checking folder: 0 of ' + fileCount(total) +
+      ' (0 supported)…';
+    await pause();
+    if (thisRun !== run) return null;
+    let lastYield = Date.now();
+    for (let i = 0; i < total; i++) {
+      const file = files[i];
+      if (SUPPORTED_FILE.test(file.name)) {
+        selected.push({ file, name: file.webkitRelativePath || file.name });
+      }
+      if ((i + 1) % 256 === 0 && Date.now() - lastYield >= 50) {
+        status.textContent = 'checking folder: ' + (i + 1) + ' of ' +
+          fileCount(total) + ' (' + selected.length + ' supported)…';
+        await pause();
+        if (thisRun !== run) return null;
+        lastYield = Date.now();
+      }
+    }
+    status.textContent = 'checking folder: ' + total + ' of ' +
+      fileCount(total) + ' (' + selected.length + ' supported)…';
+    return thisRun === run ? selected : null;
+  }
+
+  async function traversalPause(progress) {
+    progress.lastUpdate = progress.seen;
+    progress.onUpdate?.(progress.seen, progress.found);
+    await pause();
+  }
+
+  async function walkEntry(entry, path, selected, progress) {
+    if (progress.isCurrent && !progress.isCurrent()) return;
+    progress.seen++;
+    if (entry.isFile) {
+      if (SUPPORTED_FILE.test(entry.name)) {
+        const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+        selected.push({ file, name: path + file.name });
+        progress.found++;
+      }
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      while (true) {
+        if (progress.isCurrent && !progress.isCurrent()) return;
+        const page = await new Promise((resolve, reject) =>
+          reader.readEntries(resolve, reject));
+        if (!page.length) break;
+        for (const child of page) {
+          await walkEntry(child, path + entry.name + '/', selected, progress);
+        }
+        if (!progress.lastUpdate) await traversalPause(progress);
+      }
+    }
+    if (progress.seen - progress.lastUpdate >= 500) {
+      await traversalPause(progress);
+    }
+  }
+
+  async function transferred(transfer, progress = {}) {
+    Object.assign(progress, { seen: 0, found: 0, lastUpdate: 0 });
+    const items = Array.from(transfer.items || []).filter(item => item.kind === 'file');
+    if (items.length) {
+      // Read drag handles before the drop event's data store becomes unavailable.
+      const sources = items.map(item => ({
+        entry: (item.getAsEntry || item.webkitGetAsEntry)?.call(item),
+        file: item.getAsFile?.()
+      }));
+      const selected = [];
+      let resolved = false;
+      for (const { entry, file } of sources) {
+        if (entry) {
+          resolved = true;
+          await walkEntry(entry, '', selected, progress);
+        } else if (file) {
+          resolved = true;
+          progress.seen++;
+          if (SUPPORTED_FILE.test(file.name)) {
+            selected.push({ file, name: file.name });
+            progress.found++;
+          }
+        }
+      }
+      if (resolved) return selected;
+    }
+    return fileItems(transfer.files || []);
+  }
+
+  drop.onclick = () => filesInput.click();
+  drop.onkeydown = event => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      filesInput.click();
+    }
+  };
+  chooseFolder.onclick = () => {
+    folderInput.value = '';
+    folderInput.click();
+  };
+  filesInput.onchange = () => {
+    scan(fileItems(filesInput.files));
+    filesInput.value = '';
+  };
+  folderInput.onchange = async () => {
+    status.textContent = 'folder selected; preparing file list…';
+    const thisRun = ++run;
+    await pause();
+    if (thisRun !== run) return;
+    const files = folderInput.files;
+    const selected = await folderItems(files, thisRun);
+    if (!selected) return;
+    folderInput.value = '';
+    await scan(selected);
+  };
+  document.addEventListener('dragover', event => {
+    event.preventDefault();
+    drop.classList.add('drag');
+  });
+  document.addEventListener('dragleave', event => {
+    if (!event.relatedTarget) drop.classList.remove('drag');
+  });
+  document.addEventListener('drop', async event => {
+    event.preventDefault();
+    drop.classList.remove('drag');
+    const thisRun = ++run;
+    status.textContent = 'checking dropped items…';
+    const progress = {
+      isCurrent: () => thisRun === run,
+      onUpdate: (seen, found) => {
+        if (thisRun === run) status.textContent = 'checking dropped folder: ' +
+          seen + ' entries, ' + found + ' supported…';
+      }
+    };
+    try {
+      const selected = await transferred(event.dataTransfer, progress);
+      if (thisRun !== run) return;
+      await scan(selected);
+    } catch (error) {
+      if (thisRun === run) {
+        status.textContent = 'could not read dropped folder: ' + error.message;
+      }
+    }
+  });
+  document.addEventListener('paste', async event => {
+    const items = await transferred(event.clipboardData);
+    if (items.length) {
+      event.preventDefault();
+      await scan(items);
+    }
+  });
+}
+</script>
+</body>
+</html>
